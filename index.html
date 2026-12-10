@@ -546,12 +546,12 @@ function saveDraft(now){
   };
   if(now) return run(); saveDraft._t=setTimeout(run,700);
 }
-async function rascunhos(deste){
+async function rascunhos(){
   const emUso=new Set(((await navigator.locks?.query())?.held||[]).map(l=>l.name));
   const out=[];
   for(const k of await IDB.keys()){
     if(!String(k).startsWith("doc:")) continue;
-    const id=k.slice(4); if(id!==deste && (id===S.docId || emUso.has("memorial:"+id))) continue;
+    const id=k.slice(4); if(id===S.docId || emUso.has("memorial:"+id)) continue;
     const r=await IDB.get(k); if(r?.proj) out.push({...r,id});
   }
   return out.sort((a,b)=>b.quando-a.quando);
@@ -697,12 +697,17 @@ function recuperar(r){
 }
 async function abrirArquivo({h,name,text}){
   try{
+    confirmarCampo();
+    if(S.dirtyP){
+      const mesmo=!!(h&&S.fhP&&await h.isSameEntry(S.fhP));
+      if(!await resolverPendencia()) return;
+      if(mesmo && !S.dirtyP && h) text=await (await h.getFile()).text();   /* acabou de ser salvo: relê */
+    }
     const d = JSON.parse(text.replace(/^\uFEFF/,""));
     if(d.tipo!=="memorial-projeto") return alert("Este arquivo não é um projeto de memorial.");
-    if(S.dirtyP) await saveDraft(true);   /* o projeto que estava aberto continua recuperável */
     const legado=!/\.memorial$/i.test(name), revArq=d.projeto?.revisoes?.at(-1)?.rev??null;
     let r=null;
-    for(const x of await rascunhos(S.docId).catch(()=>[])){
+    for(const x of await rascunhos().catch(()=>[])){
       if(h&&x.h ? await h.isSameEntry(x.h) : x.nome===name){ r=x; break; }
     }
     if(r){
@@ -719,7 +724,7 @@ async function abrirArquivo({h,name,text}){
 const ACT = {
   desfazer(){ undo(); }, refazer(){ redo(); }, ajuda(){}, padrao(){ abrirPadrao(); },
   async novoProjeto(){
-    if(S.dirtyP && !confirm("Descartar alterações não salvas do projeto atual?")) return;
+    if(!await resolverPendencia()) return;
     clearTimeout(saveDraft._t); IDB.del("doc:"+S.docId).catch(()=>{}); novoDoc(); S.dirH=null; S.revArq=null; S.legado=false;
     S.proj = blankProject(); rebuildLib(); S.fhP=null; S.nameP="(novo — não salvo)"; S.dirtyP=false; S.selAmb=null; histReset(); renderAll(); saveDraft(); toast("Projeto novo criado");
   },
@@ -730,6 +735,7 @@ const ACT = {
   salvarComo(){ return ACT.salvarProjeto(true); },
   async salvarProjeto(como){
     try{
+      confirmarCampo();
       const rev = revAtual().rev||"";
       let h = como ? null : S.fhP;
       if(h && S.revArq!=null && rev!==S.revArq){
@@ -783,7 +789,23 @@ function renderFiles(){
   $("#files").innerHTML = `${t&&(S.dirtyP||S.dirtyS)?`<span class="saved" title="Cópia de segurança no navegador. O arquivo oficial é o .memorial — salve com Ctrl+S.">rascunho auto ${t} · </span>`:""}Projeto: <b>${esc(S.nameP)}</b>${S.dirtyP?` <span title="Alterações não salvas no arquivo">•</span>`:""}<br>Biblioteca padrão: <b>${S.std.itens.length} itens${v?` · ${v}`:""}</b>${S.dirtyS?` <span title="Alterada — gere o novo HTML na ⚙">• não distribuída</span>`:""}`;
   const g=$("#bGear"); if(g){ g.classList.toggle("dirty",S.dirtyS); g.classList.toggle("on",S.tab==="padrao"); }
 }
-window.addEventListener("beforeunload",e=>{ if(saveDraft._t) saveDraft(true); if(S.dirtyP||S.dirtyS){ e.preventDefault(); e.returnValue=""; }});
+/* o valor de um campo só é registrado quando o cursor sai dele */
+function confirmarCampo(){ const c=document.activeElement; if(c?.matches?.("input,textarea,select")) c.blur(); }
+window.addEventListener("beforeunload",e=>{ confirmarCampo(); if(saveDraft._t) saveDraft(true); if(S.dirtyP){ e.preventDefault(); e.returnValue=""; }});
+/* só chega aqui quem confirmou a saída; travamento ou queda de energia não passam, e o rascunho fica para recuperar.
+   A marca vai no localStorage porque o IndexedDB pode não terminar de apagar durante o fechamento. */
+const DESCARTE="memorial-descartar:";
+window.addEventListener("pagehide",e=>{ if(!e.persisted && S.dirtyP) try{ localStorage.setItem(DESCARTE+S.docId,"1"); }catch(_){} });
+/* antes de trocar de projeto: salvar, não salvar ou cancelar */
+async function resolverPendencia(){
+  confirmarCampo();
+  if(!S.dirtyP) return true;
+  const op=await escolher("Alterações não salvas",`<p>O projeto aberto (<b>${esc(S.nameP)}</b>) tem alterações que não foram salvas.</p>`,["Salvar","Não salvar"]);
+  if(op===null) return false;
+  if(op===0){ await ACT.salvarProjeto(); return !S.dirtyP; }
+  clearTimeout(saveDraft._t); await IDB.del("doc:"+S.docId).catch(()=>{}); S.dirtyP=false; renderFiles();
+  return true;
+}
 
 /* ======================================================================
    ABA PROJETO
@@ -2437,7 +2459,7 @@ document.addEventListener("click",e=>{
   }
 });
 document.addEventListener("keydown",async e=>{
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"){ e.preventDefault(); if($(".mdl")) return; if(e.shiftKey) await ACT.salvarProjeto(true); else if(S.dirtyP||S.legado) await ACT.salvarProjeto(); else toast(S.dirtyS?"Projeto sem alterações · a biblioteca padrão foi alterada: gere o novo HTML na ⚙":"Nada a salvar — tudo já está no arquivo"); }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"){ e.preventDefault(); if($(".mdl")) return; confirmarCampo(); if(e.shiftKey) await ACT.salvarProjeto(true); else if(S.dirtyP||S.legado) await ACT.salvarProjeto(); else toast(S.dirtyS?"Projeto sem alterações · a biblioteca padrão foi alterada: gere o novo HTML na ⚙":"Nada a salvar — tudo já está no arquivo"); }
   const tg=e.target, typing=tg.matches?.("input[type=text],input[type=search],input[type=number],textarea");
   if((e.ctrlKey||e.metaKey)&&!typing&&!$(".bk")){
     const k=e.key.toLowerCase();
@@ -2458,6 +2480,9 @@ document.addEventListener("keydown",async e=>{
       await IDB.set("doc:anterior",{proj:velho.proj, itensUsados:velho.v===5?undefined:(velho.lib||[]).filter(x=>usados.has(x.id)), nome:"", quando:velho.quando||Date.now()});
       if(velho.std) await IDB.set("padrao",{std:velho.std,stdDirty:velho.stdDirty,quando:velho.quando});
       await IDB.del("rascunho"); localStorage.removeItem("memorial-rascunho-v5"); localStorage.removeItem("memorial-rascunho-v3");
+    }
+    for(const k of Object.keys(localStorage).filter(k=>k.startsWith(DESCARTE))){
+      await IDB.del("doc:"+k.slice(DESCARTE.length)); localStorage.removeItem(k);
     }
     const p=await IDB.get("padrao");
     if(p?.std && (p.std.ver||"")>=(S.std.ver||"")){ S.std={ver:p.std.ver||"",senha:p.std.senha||"",itens:normalizeLib(p.std.itens||[]),modelos:p.std.modelos||[]}; S.dirtyS=!!p.stdDirty; }
